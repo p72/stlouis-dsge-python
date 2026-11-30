@@ -23,7 +23,7 @@
   figures/cf_fiscal_us.png          3つの政策×4変数（HtM 30%, ルールと据え置き）
   figures/cf_fiscal_us_cons.png     家計の種類ごとの消費
   figures/cf_fiscal_us_mult.png     累積乗数（HtM 0・13・30%）
-  figures/cf_fiscal_us_vs_jp.png    日本版（本格版パラメータ, HtM 13%）との比較（据え置きは日米とも4四半期）
+  figures/cf_fiscal_us_vs_jp.png    日本版（本格版パラメータ＋日本向けの固定パラメータ, HtM 13%）との比較（据え置きは日米とも4四半期）
   figures/cf_fiscal_us_peg.png      据え置きの長さ（1〜12四半期）と4期目の累積乗数（日米）
   data/cf_fiscal_us.csv             すべての経路（定常状態からの差）
   data/cf_fiscal_us_summary.csv     1・4・8・12期目の効果と累積乗数（日本版の行も付ける）
@@ -106,8 +106,11 @@ if __name__ == '__main__':
 
     res = run()
     with peg_length(PEG):                      # 日本も同じ4四半期据え置きでそろえる
-        src_jp, res_jp = J.run('mean')
+        src_jp, res_jp, cal_jp, th_jp = J.run('mean')   # 日本向けの固定パラメータ（#17）込み
     print('日本版のパラメータ:', src_jp)
+    print('日本向けの固定パラメータ:', {k: round(v, 4) for k, v in cal_jp.items()})
+    print('一律給付の1年MPC 米国(HtM 30%):', round(J.transfer_mpc(make_model_us(HTM[BASE_HTM])), 3),
+          ' 日本:', round(J.transfer_mpc(J.make_model(th_jp, J.HTM[J.BASE_HTM], cal_jp)), 3))
     pd.concat({' | '.join(k): v for k, v in res.items()}, axis=1).to_csv(
         os.path.join(HERE, 'data', 'cf_fiscal_us.csv'), float_format='%.5f')
     summ = pd.concat([summary(res, '米国'), summary(res_jp, '日本')], ignore_index=True)
@@ -194,7 +197,7 @@ if __name__ == '__main__':
 
     # 図4: 日米比較（乗数 + GDP の経路）
     jp_base = J.BASE_HTM
-    groups = [('日本（本格版パラメータ, HtM 13%）', res_jp, jp_base, '#e6550d'),
+    groups = [('日本（本格版＋日本向け固定パラメータ, HtM 13%）', res_jp, jp_base, '#e6550d'),
               ('米国（HtM 13%, 日本と同じ）', res, list(HTM)[2], '#6baed6'),
               ('米国（HtM 30%, 基準）', res, BASE_HTM, '#08306b')]
     fig = plt.figure(figsize=(17, 11))
@@ -219,8 +222,7 @@ if __name__ == '__main__':
     fig.tight_layout(rect=[0, 0, 1, 0.95]); fig.savefig(os.path.join(HERE, 'figures', 'cf_fiscal_us_vs_jp.png'), dpi=130)
 
     # 図5: 据え置きの長さと乗数（日米）
-    th_jp = J.posterior_theta('mean')
-    models = {'米国（HtM 30%）': make_model_us(HTM[BASE_HTM]), '日本（HtM 13%）': J.make_model(th_jp, J.HTM[J.BASE_HTM])}
+    models = {'米国（HtM 30%）': make_model_us(HTM[BASE_HTM]), '日本（HtM 13%）': J.make_model(th_jp, J.HTM[J.BASE_HTM], cal_jp)}
     pfs = {k: J.PerfectForesight(v) for k, v in models.items()}
     pegs = np.arange(0, 13)
     rows = []
