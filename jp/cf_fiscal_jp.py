@@ -39,7 +39,7 @@ sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 import estimate_jp as E                                         # noqa: E402
 from hd_jp_est import posterior_theta                           # noqa: E402
-from stlouis_dsge import Model                                  # noqa: E402
+from stlouis_dsge import Model, default_params                  # noqa: E402
 
 SIZE = 0.01           # 四半期GDPの1%を4四半期 = 年間GDPの1%
 DUR = 4               # 政策の期間（四半期）
@@ -51,11 +51,45 @@ POL = {'① 政府消費': 'g', '② 一律給付（全家計）': 't', '③ 低
 MON = {'ルール': False, '据え置き': True}
 
 
-def make_model(theta, htm_share):
+# 定常状態・財政・家計の構成を日本向けにした値（推定していない「固定パラメータ」。原典は米国の値）
+#   名前: (日本の値, 原典の米国の値の説明, 根拠)
+JP_CALIB_SRC = {
+    'GZ_bar': (1.0021, '1.0049（年1.9%）', '1人当たり実質GDP成長率 1994〜2026Q3 平均 年0.83%（観測データ）'),
+    'GN_bar': (1.0, '0.9998', '労働時間のトレンドは0（成長は GZ にまとめる）'),
+    'bg_gdp': (4 * 1.37, '年間GDPの64%', 'IMF F&D (2026) の一般政府純債務（広い定義）約137%。総債務は約233%'),
+    'g_gdp': (0.198, '0.202', 'ESRI QE 政府最終消費支出/GDP（名目, 2015〜2026Q3 平均）'),
+    'taul_bar': (0.30, '0.186', '社会保険料込みの労働所得税率。郡司・宮﨑の日本向け設定 0.3'),
+    'tauk_bar': (0.25, '0.218', '消費税の実効税率（定常状態で予算から決まる）が日本の約8%になるように設定'),
+    'lam': (0.70, '0.61', '株式・投資信託を持たない世帯をおよそ7割とみた（各種世帯調査の目安）'),
+}
+JP_CALIB = {k: v[0] for k, v in JP_CALIB_SRC.items()}
+MPC_TARGET = 0.25     # 特別定額給付金（2020年）の1年の限界消費性向の推計 0.2〜0.3 の中ほど
+
+
+def make_model(theta, htm_share, calib=None):
+    """calib=None は原典（米国）の固定パラメータ。dict を渡すとその値で上書きする"""
     prm = {k: v for k, v in zip(E.NAMES, theta) if not k.startswith('me_')}
-    m = Model({**prm, 'htm_share': htm_share}, htm=True)
+    m = Model({**prm, **(calib or {}), 'htm_share': htm_share}, htm=True)
     m.solve(verbose=False)
     return m
+
+
+def transfer_mpc(m):
+    """一回きりの一律給付（四半期GDPの1%, 第1四半期だけ, 日銀ルール）に対する、1年間の消費の増加 ÷ 給付額"""
+    p, ss = m.p, m.ss
+    e = np.zeros((H, m.ne))
+    x = 0.01 * ss['gdp'] / ss['t']
+    e[0, m.sidx['t']] = x / p['sig_t']
+    e[1, m.sidx['t']] = -p['rho_t'] * x / p['sig_t']
+    y = PerfectForesight(m).run(e)
+    return y[:4, m.idx['c']].sum() / y[:4, m.idx['tt']].sum()
+
+
+def calibrate_psiw(theta, calib, htm_share=0.13, target=MPC_TARGET):
+    """労働者の国債の持ち高を変えるコスト psiw を、一律給付の1年の限界消費性向が target になるように決める（二分法, 対数）"""
+    from scipy.optimize import brentq
+    f = lambda lp: transfer_mpc(make_model(theta, htm_share, {**calib, 'psiw': np.exp(lp)})) - target
+    return float(np.exp(brentq(f, np.log(2e-3), np.log(0.5), xtol=1e-4)))
 
 
 class PerfectForesight:
@@ -138,18 +172,55 @@ def to_frame(m, y):
     return out
 
 
-def run(which='mean'):
+def jp_calib(theta):
+    c = dict(JP_CALIB)
+    c['psiw'] = calibrate_psiw(theta, c)
+    return c
+
+
+def multipliers(theta, calib, h=0.13, k=4):
+    """{(政策, 金融政策): k期目までの累積乗数}"""
+    m = make_model(theta, h, calib)
+    pf = PerfectForesight(m)
+    return {(pn, mn): to_frame(m, simulate(m, pf, kind, peg)).loc[k, 'mult']
+            for pn, kind in POL.items() for mn, peg in MON.items()}
+
+
+def steps(theta, calib):
+    """米国の設定から1グループずつ日本の値に置き換えたときの累積乗数（4期目, HtM 13%）"""
+    groups = [('原典（米国の設定）', []), ('＋成長率', ['GZ_bar', 'GN_bar']), ('＋政府債務', ['bg_gdp']),
+              ('＋税率', ['taul_bar', 'tauk_bar']), ('＋政府消費の比率', ['g_gdp']), ('＋労働者の割合', ['lam']),
+              ('＋給付の消費性向（psiw）', ['psiw'])]
+    rows, cur = [], {}
+    for name, keys in groups:
+        cur.update({k: calib[k] for k in keys})
+        m = make_model(theta, 0.13, cur)
+        mu = multipliers(theta, cur)
+        rows.append({'変更': name, '消費税の実効税率(内生)': m.p['tauc'], '実質金利(定常, 年%)': 400 * (m.ss['R'] / m.ss['Pi'] - 1),
+                     '一律給付の1年MPC': transfer_mpc(m), **{f'{p_}|{m_}': v for (p_, m_), v in mu.items()}})
+    # 感応度: 物価の粘着性を米国並みに（日本の推定値はフィリップス曲線が急）
+    c2 = {**calib, 'etap': default_params()['etap']}
+    m = make_model(theta, 0.13, c2)
+    rows.append({'変更': '（感応度）日本設定＋価格の粘着性を米国並み', '消費税の実効税率(内生)': m.p['tauc'],
+                 '実質金利(定常, 年%)': 400 * (m.ss['R'] / m.ss['Pi'] - 1), '一律給付の1年MPC': transfer_mpc(m),
+                 **{f'{p_}|{m_}': v for (p_, m_), v in multipliers(theta, c2).items()}})
+    return pd.DataFrame(rows)
+
+
+def run(which='mean', calib='jp'):
+    """calib='jp' は日本向けの固定パラメータ（既定）、'us' は原典のまま"""
     th, src = posterior_theta(which, return_source=True)
+    cal = jp_calib(th) if calib == 'jp' else None
     res = {}
     for hname, h in HTM.items():
-        m = make_model(th, h)
+        m = make_model(th, h, cal)
         pf = PerfectForesight(m)
         for pname, kind in POL.items():
             for mname, peg in MON.items():
                 y = simulate(m, pf, kind, peg)
                 if y is not None:
                     res[(hname, pname, mname)] = to_frame(m, y)
-    return src, res
+    return src, res, cal, th
 
 
 if __name__ == '__main__':
@@ -160,8 +231,16 @@ if __name__ == '__main__':
     plt.rcParams['font.family'] = 'IPAGothic'
     plt.rcParams['axes.unicode_minus'] = False
     which = sys.argv[1] if len(sys.argv) > 1 else 'mean'
-    src, res = run(which)
+    src, res, cal, th = run(which)
     print('使用パラメータ:', src)
+    print('日本向けの固定パラメータ:', {k: round(v, 4) for k, v in cal.items()})
+    st = steps(th, cal)
+    st.to_csv(os.path.join(HERE, 'data', 'cf_fiscal_jp_calib_steps.csv'), index=False, float_format='%.3f')
+    with pd.option_context('display.width', 300, 'display.max_columns', 20):
+        print(st.round(2).to_string(index=False))
+    pd.DataFrame([{'パラメータ': k, '日本の値': cal[k], '原典（米国）': JP_CALIB_SRC[k][1] if k in JP_CALIB_SRC else '0.2794',
+                   '根拠': JP_CALIB_SRC[k][2] if k in JP_CALIB_SRC else f'一律給付の1年の限界消費性向が{MPC_TARGET}になるように逆算'}
+                  for k in cal]).to_csv(os.path.join(HERE, 'data', 'cf_fiscal_jp_calib.csv'), index=False, float_format='%.4f')
 
     pd.concat({' | '.join(k): v for k, v in res.items()}, axis=1).to_csv(
         os.path.join(HERE, 'data', 'cf_fiscal_jp.csv'), float_format='%.5f')
@@ -208,7 +287,7 @@ if __name__ == '__main__':
                 ax.set_ylabel(ttl)
             if r_i == len(panels) - 1:
                 ax.set_xlabel('開始からの四半期')
-    fig.suptitle('GDPの1%を1年間：政府消費と給付金の効き方（HtM家計 13%, 国債で賄い後で増税）【本格版パラメータ】',
+    fig.suptitle('GDPの1%を1年間：政府消費と給付金の効き方（HtM家計 13%, 国債で賄い後で増税）【本格版パラメータ＋日本向けの固定パラメータ】',
                  fontsize=14)
     fig.tight_layout(rect=[0, 0, 1, 0.96]); fig.savefig(os.path.join(HERE, 'figures', 'cf_fiscal_jp.png'), dpi=130)
 
@@ -217,14 +296,14 @@ if __name__ == '__main__':
     for ax, pname in zip(axes, POL):
         f = res[(BASE_HTM, pname, 'ルール')]
         ax.plot(q, f.loc[q, 'c_htm'], color='#d95f02', lw=2.2, label='手元資金に余裕がない家計（13%）')
-        ax.plot(q, f.loc[q, 'c_w'], color='#1b9e77', lw=2.2, label='貯金できる労働者（48%）')
-        ax.plot(q, f.loc[q, 'c_s'], color='#7570b3', lw=2.2, label='資本家（39%）')
+        ax.plot(q, f.loc[q, 'c_w'], color='#1b9e77', lw=2.2, label='貯金できる労働者（57%）')
+        ax.plot(q, f.loc[q, 'c_s'], color='#7570b3', lw=2.2, label='資本家（30%）')
         ax.plot(q, f.loc[q, 'c'], color='k', lw=1.4, ls='--', label='消費全体')
         ax.axvspan(0.5, DUR + 0.5, **PROG, label='政策の期間（1年）')
         ax.axhline(0, color='k', lw=0.6); ax.grid(alpha=0.3); ax.set_title(pname)
         ax.set_xlabel('開始からの四半期'); ax.legend(fontsize=8, loc='best'); ax.set_xticks([1, 4, 8, 12, 16, 20])
     axes[0].set_ylabel('消費全体の変化への寄与（%）')
-    fig.suptitle('だれの消費が動くか（HtM 13%, 日銀ルール）', fontsize=14)
+    fig.suptitle('だれの消費が動くか（HtM 13%, 日銀ルール, 日本向けの固定パラメータ）', fontsize=14)
     fig.tight_layout(rect=[0, 0, 1, 0.93]); fig.savefig(os.path.join(HERE, 'figures', 'cf_fiscal_jp_cons.png'), dpi=130)
 
     # 図3: 累積乗数（4期目・8期目）
@@ -247,5 +326,5 @@ if __name__ == '__main__':
         ax.grid(axis='y', alpha=0.3); ax.legend(fontsize=8.5, loc='upper right')
         ax.set_title(f'{k}四半期目までの累積乗数（ΣGDPの増加 ÷ Σ政府が使った額）')
     axes[0].set_ylabel('乗数（1 = 使った額と同じだけGDPが増える）')
-    fig.suptitle('累積乗数：HtM家計のシェアと金融政策で比べる（③はHtM 0%だと配る相手がいないので空欄）', fontsize=13)
+    fig.suptitle('累積乗数：HtM家計のシェアと金融政策で比べる（日本向けの固定パラメータ, ③はHtM 0%だと配る相手がいないので空欄）', fontsize=13)
     fig.tight_layout(rect=[0, 0, 1, 0.93]); fig.savefig(os.path.join(HERE, 'figures', 'cf_fiscal_jp_mult.png'), dpi=130)

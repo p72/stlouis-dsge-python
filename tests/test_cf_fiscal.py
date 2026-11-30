@@ -24,7 +24,9 @@ def test_htm_steady_state_and_budget(h):
 
 
 def test_scenarios():
-    src, res = F.run()
+    src, res, cal, th = F.run()
+    # 日本設定: 一律給付の1年の限界消費性向が目標どおり
+    assert F.transfer_mpc(F.make_model(th, 0.13, cal)) == pytest.approx(F.MPC_TARGET, abs=0.01)
     for (hn, pn, mn), f in res.items():
         # 政府の支出は4四半期だけ、四半期GDPの1%
         np.testing.assert_allclose(f['spend'].iloc[:F.DUR], 1.0, atol=1e-8)
