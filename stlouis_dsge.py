@@ -88,6 +88,9 @@ CORE_VARS = ['cw', 'cNw', 'cOw', 'bw', 'cs', 'cNs', 'cOs', 'Qk', 'i', 'u', 'Rk',
              'n', 'w', 'mrs', 'Pi', 'R', 'y', 'v', 'oY', 'mc', 'pV', 'pO', 'cN', 'cO',
              'c', 'gdp', 'bg', 'taul', 'tauk', 'd', 'rr', 'Pih']
 STICKY_ONLY = ['Piw', 'Pind', 'Pwind']
+# 手元資金に余裕がない家計（hand-to-mouth, HtM）。Model(htm=True) のときだけ加える（既定のモデルは原典のまま）
+HTM_VARS = ['ch', 'cNh', 'cOh']
+HTM_EXO = ['th']                 # HtM 家計だけに配る給付（1人あたり, 定常状態 0 の水準）
 EXO_VARS = ['GZ', 'GN', 'zeta', 'mup', 'muw', 'oS', 'chi', 'vt', 'g', 't', 'mp', 'pistar',
             'emup_lag', 'emuw_lag', 'chit', 'tt', 'GNt', 'ecovN_lag']
 OBS_VARS = ['Pi_l1', 'Pi_l2', 'Pi_l3', 'Pih_l1', 'Pih_l2', 'Pih_l3',
@@ -137,12 +140,16 @@ def steady_state(p):
     tauc = (g + t + bg / (Pi * Gam) - bg / R - taul * w * n - tauk * (Rk * ku + d)) / (cN + pO * cO)
     p['tauc'] = tauc
     lam = p['lam']
-    bw = p['lbw_gdp'] * gdp / lam
+    muH = p.get('htm_share', 0.0) if p.get('_htm') else 0.0   # HtM 家計の人口シェア（労働者 lam の一部）。0 なら原典と同じ
+    lamS = lam - muH                         # 貯蓄できる労働者（原典の「労働者」）
+    bw = p['lbw_gdp'] * gdp / lamS
     p['bw_bar'] = bw
     rhs = (1 - taul) * w * n / lam + bw / (Pi * Gam) + t - bw / R
     cNw = rhs / ((1 + tauc) * (1 + pO * kapC))
     cOw = kapC * cNw
-    cNs = (cN - lam * cNw) / (1 - lam)
+    cNh = ((1 - taul) * w * n / lam + t) / ((1 + tauc) * (1 + pO * kapC))   # HtM: 所得をその期に全部使う
+    cOh = kapC * cNh
+    cNs = (cN - lamS * cNw - muH * cNh) / (1 - lam)
     cOs = kapC * cNs
     nuC, wC = p['nuC'], p['omegaC']
     ces = lambda cn, co: ((1 - wC) ** (1 / nuC) * cn ** ((nuC - 1) / nuC)
@@ -157,13 +164,14 @@ def steady_state(p):
              Rk=Rk, k=k, ku=ku, n=n, w=w, mrs=mrs, Pi=Pi, R=R, y=y, v=v, oY=oY, mc=mc,
              pV=pV, pO=pO, cN=cN, cO=cO, c=c, gdp=gdp, bg=bg, taul=taul, tauk=tauk, d=d,
              rr=R / Pi, Pih=Pi)
+    s.update(cNh=cNh, cOh=cOh, ch=ces(cNh, cOh))
     full = dict(s)
     full.update(Piw=p['GZ_bar'] * Pi, Pind=Pi, Pwind=p['GZ_bar'] * Pi)
     for key, val in s.items():
         full[key + '_f'] = val
     full.update(GZ=p['GZ_bar'], GN=p['GN_bar'], zeta=1.0, mup=p['mup_bar'], muw=p['muw_bar'],
                 oS=oS, chi=1.0, vt=p['vartheta_bar'], g=g, t=t, mp=1.0, pistar=Pi,
-                emup_lag=0.0, emuw_lag=0.0, chit=1.0, tt=t, GNt=p['GN_bar'], ecovN_lag=0.0)
+                emup_lag=0.0, emuw_lag=0.0, chit=1.0, tt=t, GNt=p['GN_bar'], ecovN_lag=0.0, th=0.0)
     p['oS_bar'], p['g_bar'], p['t_bar'] = oS, g, t
     full.update(Pi_l1=Pi, Pi_l2=Pi, Pi_l3=Pi, Pih_l1=Pi, Pih_l2=Pi, Pih_l3=Pi,
                 gdp_obs=400 * np.log(Gam), ffr=400 * np.log(R), core_yoy=400 * np.log(Pi),
@@ -173,7 +181,7 @@ def steady_state(p):
                 hours_obs=400 * np.log(p['GN_bar']), gas_obs=400 * np.log(Pi), oil_obs=np.log(pO),
                 Raaa=R * p['vartheta_bar'])
     # 資本家の予算制約（ワルラス法則でモデルからは落としている）のチェック
-    bs = (bg - lam * bw) / (1 - lam)
+    bs = (bg - lamS * bw) / (1 - lam)
     lhs = (1 - lam) * ((1 + tauc) * (cNs + pO * cOs) + bs / R - bs / (Pi * Gam) - t) + i
     rhs = (1 - tauk) * (Rk * ku + d) + pO * oS
     p['walras_check'] = lhs - rhs
@@ -263,13 +271,20 @@ def block_equations(L, C, F, E, p, sfx, flex):
     eq.append(x('oY') - (x('pV') / x('pO')) ** nuY * wY / (1 - wY) * x('v'))               # (72)
     # --- 資源制約・原油・GDP ---
     eq.append(x('cN') + C('g') + x('i') + A(x('u')) * xl('k') / Gam - x('y') * (1 - price_cost))  # (73)
-    eq.append(x('cN') - lam * x('cNw') - (1 - lam) * x('cNs'))                             # (74)
-    eq.append(x('cO') - lam * x('cOw') - (1 - lam) * x('cOs'))                             # (75)
+    muH = p.get('htm_share', 0.0) if p.get('_htm') else 0.0
+    eq.append(x('cN') - (lam - muH) * x('cNw') - muH * (x('cNh') if muH else 0) - (1 - lam) * x('cNs'))  # (74)
+    eq.append(x('cO') - (lam - muH) * x('cOw') - muH * (x('cOh') if muH else 0) - (1 - lam) * x('cOs'))  # (75)
+    if p.get('_htm'):
+        # --- HtM 家計（拡張）: 労働所得（労働者と同じ時間）と給付を、その期に全部使う ---
+        eq.append((1 + tauc) * (x('cNh') + x('pO') * x('cOh'))
+                  - (1 - x('taul')) * x('w') * x('n') / lam - C('tt') - C('th'))
+        eq.append(x('cOh') - x('pO') ** (-nuC) * wC / (1 - wC) * x('cNh'))
+        eq.append(x('ch') - ces(x('cNh'), x('cOh')))
     eq.append(x('c') - x('cN') - x('pO') * x('cO'))                                        # (76)
     eq.append(x('cO') + x('oY') - C('oS'))                                                  # (77)
     eq.append(x('gdp') - x('y') - x('pO') * (C('oS') - x('oY')))                           # (78)
     # --- 政府 ---
-    eq.append(C('g') + C('tt') + xl('bg') / (Pi * Gam)
+    eq.append(C('g') + C('tt') + (muH * C('th') if p.get('_htm') else 0) + xl('bg') / (Pi * Gam)
               - tauc * (x('cN') + x('pO') * x('cO')) - x('taul') * x('w') * x('n')
               - x('tauk') * (x('Rk') * x('ku') + x('d')) - x('bg') / R)                     # (79)
     debt_ratio = (xl('bg') / xl('gdp')) / p['bg_gdp']
@@ -317,6 +332,8 @@ def exo_equations(L, C, E, p):
     eq.append(lg(C('GNt')) - lg(C('GN')) - p['sig_N_cov'] * E('N_cov')
               + p['sig_N_cov'] * L('ecovN_lag'))
     eq.append(C('ecovN_lag') - E('N_cov'))
+    if p.get('_htm'):
+        eq.append(C('th') - p.get('rho_th', 0.0) * L('th') - E('th'))       # HtM 向け給付（水準, 定常状態0）
     return eq
 
 
@@ -349,13 +366,17 @@ def obs_equations(L, C, F, p, ms_f, ms, Pif):
 # 4. モデルクラス：線形化と QZ 解法
 # ---------------------------------------------------------------------------
 class Model:
-    def __init__(self, params=None):
+    def __init__(self, params=None, htm=False):
+        """htm=True で「手元資金に余裕がない家計」（人口シェア params['htm_share']）と、その家計だけへの給付 th を加える"""
         self.p = default_params()
         if params:
             self.p.update(params)
-        self.vars = (CORE_VARS + STICKY_ONLY + [v + '_f' for v in CORE_VARS] + EXO_VARS + OBS_VARS)
+        self.p['_htm'] = bool(htm)
+        core = CORE_VARS + (HTM_VARS if htm else [])
+        self.vars = (core + STICKY_ONLY + [v + '_f' for v in core] + EXO_VARS
+                     + (HTM_EXO if htm else []) + OBS_VARS)
         self.idx = {v: j for j, v in enumerate(self.vars)}
-        self.shocks = [s[0] for s in SHOCKS + COVID_SHOCKS]
+        self.shocks = [s[0] for s in SHOCKS + COVID_SHOCKS] + (['th'] if htm else [])
         self.sidx = {s: j for j, s in enumerate(self.shocks)}
         self.n, self.ne = len(self.vars), len(self.shocks)
         self.ss = steady_state(self.p)
